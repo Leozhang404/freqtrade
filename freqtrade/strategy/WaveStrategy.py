@@ -828,8 +828,10 @@ class WaveStrategy(IStrategy):
             ).sum() > 0
             
             final_short_signal = final_short_triggers & ~is_in_cooldown
-            dataframe.loc[~final_short_signal, 'enter_short'] = 0
-            dataframe.loc[~final_short_signal, 'enter_tag'] = ''
+            # 只清空被冷却期抑制的short信号，不影响long信号的enter_tag
+            suppressed_short_signals = final_short_triggers & ~final_short_signal
+            dataframe.loc[suppressed_short_signals, 'enter_short'] = 0
+            dataframe.loc[suppressed_short_signals, 'enter_tag'] = ''
 
         # 详细调试信息
         total_short_signals = dataframe['enter_short'].sum()

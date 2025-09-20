@@ -196,7 +196,7 @@ class WaveStrategy(IStrategy):
     # V3.9 简化版: 动态止损控制参数
     # 基于持仓时间的止损收紧系数
     stoploss_time_threshold_hours = IntParameter(12, 48, default=240, space='protection', optimize=True)
-    leverage_default = DecimalParameter(1.0, 5.0, default=5.0, space='protection', optimize=False) # V5.7 新增
+    leverage_default = DecimalParameter(1.0, 5.0, default=3.0, space='protection', optimize=False) # V5.7 新增
     
     # 信号控制参数 - 简化版 (Signal Control Parameters)
     signal_cooldown_period = IntParameter(2, 8, default=5, space="buy", optimize=False)
@@ -243,6 +243,9 @@ class WaveStrategy(IStrategy):
     
     # 保守做空确认的回看期
     short_lookback_period = IntParameter(5, 20, default=6, space='sell', optimize=False)
+    
+    # 阻力位跌破做空开关
+    enable_resistance_breakdown_short = BooleanParameter(default=False, space="sell", optimize=False)
 
     # ===========================================
     # 2. informative 时间框架方法 (Multi-Timeframe Analysis)
@@ -767,33 +770,40 @@ class WaveStrategy(IStrategy):
         )
 
         # V5.18 - Resistance Breakdown Short (renamed in V5.19)
-        res_1h_breakdown_trigger = qtpylib.crossed_below(
-            dataframe['close'], dataframe['cycle_peak_value_1h'] * 1.0005
-        )
+        if self.enable_resistance_breakdown_short.value:
+            res_1h_breakdown_trigger = qtpylib.crossed_below(
+                dataframe['close'], dataframe['cycle_peak_value_1h'] * 1.0005
+            )
+        else:
+            res_1h_breakdown_trigger = pd.Series(False, index=dataframe.index)
 
         # V5.19 - 4h Resistance Breakdown Short
-        res_4h_breakdown_trigger = qtpylib.crossed_below(
-            dataframe['close'], dataframe['resistance_1_4h'] * 1.0005
-        )
+        if self.enable_resistance_breakdown_short.value:
+            res_4h_breakdown_trigger = qtpylib.crossed_below(
+                dataframe['close'], dataframe['resistance_1_4h'] * 1.0005
+            )
+        else:
+            res_4h_breakdown_trigger = pd.Series(False, index=dataframe.index)
 
-        # V5.22 - Apply Top Structure Confirmation Filter
-        lookback = self.top_structure_lookback.value
-        
-        # Filter for res_1h_breakdown_trigger
-        if res_1h_breakdown_trigger.any():
-            for index in dataframe[res_1h_breakdown_trigger].index:
-                signal_iloc = dataframe.index.get_loc(index)
-                res_level = dataframe.at[index, 'cycle_peak_value_1h'] * 1.0005
-                if not self.confirm_top_structure(dataframe, signal_iloc, res_level, lookback):
-                    res_1h_breakdown_trigger.at[index] = False
+        # V5.22 - Apply Top Structure Confirmation Filter (只在开关启用时应用)
+        if self.enable_resistance_breakdown_short.value:
+            lookback = self.top_structure_lookback.value
+            
+            # Filter for res_1h_breakdown_trigger
+            if res_1h_breakdown_trigger.any():
+                for index in dataframe[res_1h_breakdown_trigger].index:
+                    signal_iloc = dataframe.index.get_loc(index)
+                    res_level = dataframe.at[index, 'cycle_peak_value_1h'] * 1.0005
+                    if not self.confirm_top_structure(dataframe, signal_iloc, res_level, lookback):
+                        res_1h_breakdown_trigger.at[index] = False
 
-        # Filter for res_4h_breakdown_trigger
-        if res_4h_breakdown_trigger.any():
-            for index in dataframe[res_4h_breakdown_trigger].index:
-                signal_iloc = dataframe.index.get_loc(index)
-                res_level = dataframe.at[index, 'resistance_1_4h'] * 1.0005
-                if not self.confirm_top_structure(dataframe, signal_iloc, res_level, lookback):
-                    res_4h_breakdown_trigger.at[index] = False
+            # Filter for res_4h_breakdown_trigger
+            if res_4h_breakdown_trigger.any():
+                for index in dataframe[res_4h_breakdown_trigger].index:
+                    signal_iloc = dataframe.index.get_loc(index)
+                    res_level = dataframe.at[index, 'resistance_1_4h'] * 1.0005
+                    if not self.confirm_top_structure(dataframe, signal_iloc, res_level, lookback):
+                        res_4h_breakdown_trigger.at[index] = False
 
         conservative_short_trigger = gradual_short_trigger | momentum_short_trigger
 
@@ -811,11 +821,12 @@ class WaveStrategy(IStrategy):
 
         # --- 4. 信号去重与最终确认 ---
         # 防止直接做空和保守做空信号在同一根K线上重叠（保守优先）
-        # V5.19 - Update override logic for all breakdown types
-        dataframe.loc[is_flash_top_signal & res_4h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_f_res4h'
-        dataframe.loc[is_mandatory_top_signal & res_4h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_m_res4h'
-        dataframe.loc[is_flash_top_signal & res_1h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_f_res1h'
-        dataframe.loc[is_mandatory_top_signal & res_1h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_m_res1h'
+        # V5.19 - Update override logic for all breakdown types (只在开关启用时应用)
+        if self.enable_resistance_breakdown_short.value:
+            dataframe.loc[is_flash_top_signal & res_4h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_f_res4h'
+            dataframe.loc[is_mandatory_top_signal & res_4h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_m_res4h'
+            dataframe.loc[is_flash_top_signal & res_1h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_f_res1h'
+            dataframe.loc[is_mandatory_top_signal & res_1h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_m_res1h'
         dataframe.loc[is_flash_top_signal & momentum_short_trigger & short_allowed, 'enter_tag'] = 'override_f_mom'
         dataframe.loc[is_mandatory_top_signal & momentum_short_trigger & short_allowed, 'enter_tag'] = 'override_m_mom'
         dataframe.loc[is_flash_top_signal & gradual_short_trigger & short_allowed, 'enter_tag'] = 'override_f_grad'
@@ -845,17 +856,30 @@ class WaveStrategy(IStrategy):
             res_1h_breakdown_count = (final_short_signals_df['enter_tag'] == 'res_1h_breakdown_short').sum()
             res_4h_breakdown_count = (final_short_signals_df['enter_tag'] == 'res_4h_breakdown_short').sum()
             
-            override_tags = ['override_m_grad', 'override_m_mom', 'override_f_grad', 'override_f_mom',
-                             'override_f_res1h', 'override_m_res1h', 'override_f_res4h', 'override_m_res4h']
+            # 根据开关决定override_tags内容
+            if self.enable_resistance_breakdown_short.value:
+                override_tags = ['override_m_grad', 'override_m_mom', 'override_f_grad', 'override_f_mom',
+                                 'override_f_res1h', 'override_m_res1h', 'override_f_res4h', 'override_m_res4h']
+            else:
+                override_tags = ['override_m_grad', 'override_m_mom', 'override_f_grad', 'override_f_mom']
             override_count = final_short_signals_df['enter_tag'].isin(override_tags).sum()
             
-            logger.info(
-                f"ENTER_SHORT {pair_name} - 总信号:{total_short_signals} ["
-                f"快速顶:{flash_top_count}, 强制顶:{mandatory_top_count}, "
-                f"确认-缓慢:{confirm_gradual_count}, 确认-动能:{confirm_momentum_count}, "
-                f"1h阻力跌破:{res_1h_breakdown_count}, 4h阻力跌破:{res_4h_breakdown_count}, "
-                f"覆盖:{override_count}]"
-            )
+            # 根据开关决定日志内容
+            if self.enable_resistance_breakdown_short.value:
+                logger.info(
+                    f"ENTER_SHORT {pair_name} - 总信号:{total_short_signals} ["
+                    f"快速顶:{flash_top_count}, 强制顶:{mandatory_top_count}, "
+                    f"确认-缓慢:{confirm_gradual_count}, 确认-动能:{confirm_momentum_count}, "
+                    f"1h阻力跌破:{res_1h_breakdown_count}, 4h阻力跌破:{res_4h_breakdown_count}, "
+                    f"覆盖:{override_count}]"
+                )
+            else:
+                logger.info(
+                    f"ENTER_SHORT {pair_name} - 总信号:{total_short_signals} ["
+                    f"快速顶:{flash_top_count}, 强制顶:{mandatory_top_count}, "
+                    f"确认-缓慢:{confirm_gradual_count}, 确认-动能:{confirm_momentum_count}, "
+                    f"覆盖:{override_count}] (阻力跌破已关闭)"
+                )
 
         return dataframe
 

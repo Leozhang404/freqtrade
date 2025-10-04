@@ -79,7 +79,7 @@ class WaveStrategy(IStrategy):
     # ===========================================
     
     # Optimal timeframe for the strategy.
-    timeframe = "5m"
+    timeframe = "15m"
 
     # Can this strategy go short?
     can_short: bool = True
@@ -196,10 +196,14 @@ class WaveStrategy(IStrategy):
     # V3.9 简化版: 动态止损控制参数
     # 基于持仓时间的止损收紧系数
     stoploss_time_threshold_hours = IntParameter(12, 48, default=240, space='protection', optimize=True)
-    leverage_default = DecimalParameter(1.0, 5.0, default=3.0, space='protection', optimize=False) # V5.7 新增
+    leverage_default = DecimalParameter(1.0, 5.0, default=5.0, space='protection', optimize=False) # V5.7 新增
     
     # 信号控制参数 - 简化版 (Signal Control Parameters)
     signal_cooldown_period = IntParameter(2, 8, default=5, space="buy", optimize=False)
+    
+    # 实时补充机制参数 - 极简版延迟修复
+    realtime_supplement_window = IntParameter(24, 72, default=48, space="buy", optimize=False)
+    supplement_confidence_threshold = DecimalParameter(0.7, 1.0, default=0.85, space="buy", optimize=False)
 
     # === V4.0 Exit信号优化参数 (Exit Signal Optimization Parameters) ===
     # Flash Rally衰竭检测阈值 - 防山腰核心参数
@@ -235,7 +239,7 @@ class WaveStrategy(IStrategy):
     # V5.0 做空策略新增参数 (New Parameters for Shorting Strategy)
     # ===========================================
     # 宏观环境过滤器开关
-    use_macro_filter = BooleanParameter(default=True, space="protection", optimize=False)
+    use_macro_filter = BooleanParameter(default=False, space="protection", optimize=False)
     
     # DBSCAN 聚类算法参数
     dbscan_eps_pct = DecimalParameter(0.005, 0.02, default=0.008, space='protection', optimize=False) # eps 作为价格的百分比
@@ -288,6 +292,7 @@ class WaveStrategy(IStrategy):
         # dataframe['oscillation_score'] = 0.7  # 未使用，已移除
 
         if cycles and len(cycles) >= 1:
+            # === 原有逻辑保持不变 ===
             # Apply detected cycles: assign uniform values for each complete cycle
             for i, cycle in enumerate(cycles):
                 peak_idx = cycle['peak_idx']
@@ -304,7 +309,16 @@ class WaveStrategy(IStrategy):
                 dataframe.iloc[peak_idx:cycle_end, dataframe.columns.get_loc('cycle_peak_value')] = peak_value
                 dataframe.iloc[peak_idx:cycle_end, dataframe.columns.get_loc('cycle_trough_value')] = trough_value
             
-            # Fill any remaining NaN values (before first cycle) with simple rolling max/min
+            # === 新增：实时补充机制 ===
+            # 检查最新数据是否被严格周期覆盖
+            last_cycle_end = cycles[-1]['peak_idx'] if cycles else 0
+            uncovered_start = max(last_cycle_end, len(dataframe) - self.realtime_supplement_window.value)
+            
+            if uncovered_start < len(dataframe):
+                # 对未覆盖的最新数据，使用实时补充
+                self.apply_realtime_supplement(dataframe, uncovered_start, cycles)
+            
+            # 原有的NaN填充逻辑保持不变
             first_cycle_start = cycles[0]['peak_idx'] if cycles else 0
             if first_cycle_start > 0:
                 rolling_window = min(24, first_cycle_start)
@@ -314,6 +328,7 @@ class WaveStrategy(IStrategy):
                         dataframe.iloc[idx, dataframe.columns.get_loc('cycle_peak_value')] = dataframe.iloc[start_idx:idx+1]['high'].max()
                         dataframe.iloc[idx, dataframe.columns.get_loc('cycle_trough_value')] = dataframe.iloc[start_idx:idx+1]['low'].min()
         else:
+            # 原有的无周期情况处理保持不变
             # No cycles detected - use simple rolling max/min for all data
             rolling_window = 48  # 48-hour rolling window
             for idx in range(len(dataframe)):
@@ -709,10 +724,16 @@ class WaveStrategy(IStrategy):
         else:
             macro_filter = pd.Series(True, index=dataframe.index)
 
-        # --- 2. 激进做空 (Direct Short) ---
+        # --- **2. 激进做空 (Direct Short) ---
         # V5.14 - Apply macro_filter to direct short triggers
+        # V5.23 - Add gradual_top to direct short signals
+        # 说明：此处已经包含了Long Exit的gradual_top信号作为Short Enter的触发条件
+        # 当Long持仓遇到gradual_top信号时，在populate_exit_trend中会产生exit_long信号
+        # 同时，这里的gradual_top信号会产生enter_short信号，实现了同时退出Long和进入Short
         direct_short_trigger = (
-            ((dataframe['is_mandatory_top'] == 1) | (dataframe['is_flash_top'] == 1)) &
+            ((dataframe['is_mandatory_top'] == 1) | 
+             (dataframe['is_flash_top'] == 1) | 
+             (dataframe['is_gradual_top'] == 1)) &  # gradual_top = Long Exit信号同时作为Short Enter信号
             macro_filter
         )
         
@@ -720,10 +741,12 @@ class WaveStrategy(IStrategy):
         # V5.14 - Apply macro_filter to individual signals for correct tagging
         is_flash_top_signal = ((dataframe['is_flash_top'] == 1) & macro_filter)
         is_mandatory_top_signal = ((dataframe['is_mandatory_top'] == 1) & macro_filter)
+        is_gradual_top_signal = ((dataframe['is_gradual_top'] == 1) & macro_filter)
 
         dataframe.loc[direct_short_trigger & short_allowed, 'enter_short'] = 1
         dataframe.loc[is_flash_top_signal & short_allowed, 'enter_tag'] = 'flash_top_short'
         dataframe.loc[is_mandatory_top_signal & short_allowed, 'enter_tag'] = 'mandatory_top_short'
+        dataframe.loc[is_gradual_top_signal & short_allowed, 'enter_tag'] = 'gradual_top_short'
 
         # --- 3. 保守做空 (Confirmation Short) ---
         # V5.17 - Split conservative short alerts
@@ -822,15 +845,20 @@ class WaveStrategy(IStrategy):
         # --- 4. 信号去重与最终确认 ---
         # 防止直接做空和保守做空信号在同一根K线上重叠（保守优先）
         # V5.19 - Update override logic for all breakdown types (只在开关启用时应用)
+        # V5.23 - Add gradual_top_short override logic
         if self.enable_resistance_breakdown_short.value:
             dataframe.loc[is_flash_top_signal & res_4h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_f_res4h'
             dataframe.loc[is_mandatory_top_signal & res_4h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_m_res4h'
+            dataframe.loc[is_gradual_top_signal & res_4h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_g_res4h'
             dataframe.loc[is_flash_top_signal & res_1h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_f_res1h'
             dataframe.loc[is_mandatory_top_signal & res_1h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_m_res1h'
+            dataframe.loc[is_gradual_top_signal & res_1h_breakdown_trigger & short_allowed, 'enter_tag'] = 'override_g_res1h'
         dataframe.loc[is_flash_top_signal & momentum_short_trigger & short_allowed, 'enter_tag'] = 'override_f_mom'
         dataframe.loc[is_mandatory_top_signal & momentum_short_trigger & short_allowed, 'enter_tag'] = 'override_m_mom'
+        dataframe.loc[is_gradual_top_signal & momentum_short_trigger & short_allowed, 'enter_tag'] = 'override_g_mom'
         dataframe.loc[is_flash_top_signal & gradual_short_trigger & short_allowed, 'enter_tag'] = 'override_f_grad'
         dataframe.loc[is_mandatory_top_signal & gradual_short_trigger & short_allowed, 'enter_tag'] = 'override_m_grad'
+        dataframe.loc[is_gradual_top_signal & gradual_short_trigger & short_allowed, 'enter_tag'] = 'override_g_grad'
         
         final_short_triggers = (dataframe['enter_short'] == 1)
         if final_short_triggers.any():
@@ -851,6 +879,7 @@ class WaveStrategy(IStrategy):
             final_short_signals_df = dataframe[dataframe['enter_short'] == 1]
             flash_top_count = (final_short_signals_df['enter_tag'] == 'flash_top_short').sum()
             mandatory_top_count = (final_short_signals_df['enter_tag'] == 'mandatory_top_short').sum()
+            gradual_top_count = (final_short_signals_df['enter_tag'] == 'gradual_top_short').sum()
             confirm_gradual_count = (final_short_signals_df['enter_tag'] == 'confirm_gradual_short').sum()
             confirm_momentum_count = (final_short_signals_df['enter_tag'] == 'confirm_momentum_short').sum()
             res_1h_breakdown_count = (final_short_signals_df['enter_tag'] == 'res_1h_breakdown_short').sum()
@@ -858,17 +887,17 @@ class WaveStrategy(IStrategy):
             
             # 根据开关决定override_tags内容
             if self.enable_resistance_breakdown_short.value:
-                override_tags = ['override_m_grad', 'override_m_mom', 'override_f_grad', 'override_f_mom',
-                                 'override_f_res1h', 'override_m_res1h', 'override_f_res4h', 'override_m_res4h']
+                override_tags = ['override_m_grad', 'override_m_mom', 'override_f_grad', 'override_f_mom', 'override_g_grad', 'override_g_mom',
+                                 'override_f_res1h', 'override_m_res1h', 'override_g_res1h', 'override_f_res4h', 'override_m_res4h', 'override_g_res4h']
             else:
-                override_tags = ['override_m_grad', 'override_m_mom', 'override_f_grad', 'override_f_mom']
+                override_tags = ['override_m_grad', 'override_m_mom', 'override_f_grad', 'override_f_mom', 'override_g_grad', 'override_g_mom']
             override_count = final_short_signals_df['enter_tag'].isin(override_tags).sum()
             
             # 根据开关决定日志内容
             if self.enable_resistance_breakdown_short.value:
                 logger.info(
                     f"ENTER_SHORT {pair_name} - 总信号:{total_short_signals} ["
-                    f"快速顶:{flash_top_count}, 强制顶:{mandatory_top_count}, "
+                    f"快速顶:{flash_top_count}, 强制顶:{mandatory_top_count}, 缓慢顶:{gradual_top_count}, "
                     f"确认-缓慢:{confirm_gradual_count}, 确认-动能:{confirm_momentum_count}, "
                     f"1h阻力跌破:{res_1h_breakdown_count}, 4h阻力跌破:{res_4h_breakdown_count}, "
                     f"覆盖:{override_count}]"
@@ -876,7 +905,7 @@ class WaveStrategy(IStrategy):
             else:
                 logger.info(
                     f"ENTER_SHORT {pair_name} - 总信号:{total_short_signals} ["
-                    f"快速顶:{flash_top_count}, 强制顶:{mandatory_top_count}, "
+                    f"快速顶:{flash_top_count}, 强制顶:{mandatory_top_count}, 缓慢顶:{gradual_top_count}, "
                     f"确认-缓慢:{confirm_gradual_count}, 确认-动能:{confirm_momentum_count}, "
                     f"覆盖:{override_count}] (阻力跌破已关闭)"
                 )
@@ -1707,9 +1736,9 @@ class WaveStrategy(IStrategy):
                 return f"breakdown_tp_time_profit_{current_profit:.1%}"
         
         # --- V5.13: Conservative Take Profit for Direct Shorts ---
-        conservative_profit_target = 0.03
+        conservative_profit_target = 0.05
 
-        if trade.is_short and trade.enter_tag in ['flash_top_short', 'mandatory_top_short']:
+        if trade.is_short and trade.enter_tag in ['flash_top_short', 'mandatory_top_short','gradual_top_short']:
             if current_profit > conservative_profit_target:
                 return f"short_tp_conservative_{current_profit:.1%}"
         
@@ -1878,4 +1907,51 @@ class WaveStrategy(IStrategy):
             return False
 
         return True
+
+    def apply_realtime_supplement(self, dataframe, start_idx, existing_cycles):
+        """
+        实时补充机制 - 极简版
+        当严格周期检测滞后时，用最新的高低点数据补充
+        """
+        if start_idx >= len(dataframe):
+            return
+        
+        # 获取最新的滚动窗口高低点
+        window = self.realtime_supplement_window.value
+        
+        for idx in range(start_idx, len(dataframe)):
+            lookback_start = max(0, idx - window + 1)
+            
+            # 计算滚动窗口内的最高最低价
+            rolling_high = dataframe.iloc[lookback_start:idx+1]['high'].max()
+            rolling_low = dataframe.iloc[lookback_start:idx+1]['low'].min()
+            
+            # 获取最近确认周期的值作为基准
+            if existing_cycles:
+                last_cycle = existing_cycles[-1]
+                confirmed_peak = last_cycle['peak_value']
+                confirmed_trough = last_cycle['trough_value']
+                
+                # 智能融合：如果新的高低点显著突破确认值，则使用新值
+                confidence = self.supplement_confidence_threshold.value
+                
+                # 高点决策：如果滚动高点显著高于确认高点，使用滚动高点
+                if rolling_high > confirmed_peak * (1 + (1 - confidence) * 0.1):
+                    final_peak = rolling_high
+                else:
+                    final_peak = confirmed_peak * confidence + rolling_high * (1 - confidence)
+                
+                # 低点决策：如果滚动低点显著低于确认低点，使用滚动低点
+                if rolling_low < confirmed_trough * (1 - (1 - confidence) * 0.1):
+                    final_trough = rolling_low
+                else:
+                    final_trough = confirmed_trough * confidence + rolling_low * (1 - confidence)
+            else:
+                # 没有确认周期时，直接使用滚动值
+                final_peak = rolling_high
+                final_trough = rolling_low
+            
+            # 应用补充值
+            dataframe.iloc[idx, dataframe.columns.get_loc('cycle_peak_value')] = final_peak
+            dataframe.iloc[idx, dataframe.columns.get_loc('cycle_trough_value')] = final_trough
 
